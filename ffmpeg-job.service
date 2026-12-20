@@ -1,0 +1,20 @@
+# systemd unit baked into the thin VM golden image (Ubuntu + Docker + this unit).
+# On boot: read job metadata from IMDS, pull the worker image from OCIR
+# (instance-principal credential helper, no static credentials), run it.
+# The orchestrator on epg2 sets instance metadata keys:
+#   job_id, os_bucket, input_object, output_object, job_object,
+#   os_namespace, os_compartment, os_region, worker_image (full OCIR ref with tag/digest)
+[Unit]
+Description=Remote ffmpeg encode job
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ffmpeg-job-start.sh
+TimeoutStartSec=4h
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

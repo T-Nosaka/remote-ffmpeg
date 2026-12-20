@@ -1,0 +1,23 @@
+{
+    "availability_domain": "REPLACE:AP-OSAKA-1-AD-1",
+    "boot_volume_gb": 50,
+    "bucket": "ffmpeg-jobs",
+    "compartment_id": "ocid1.compartment.oc1..REPLACE",
+    "encode_max_sec": 0,
+    "fallback_on_failure": true,
+    "image_id": "ocid1.image.oc1.ap-osaka-1.REPLACE",
+    "launch_timeout_sec": 300,
+    "local_ffmpeg": "/usr/local/bin/ffmpeg-static",
+    "memory_gb": 8,
+    "namespace": "REPLACE",
+    "oci_config_path": "/app/config/remote-enc/oci-config",
+    "oci_profile": "DEFAULT",
+    "ocpus": 8,
+    "region": "ap-osaka-1",
+    "shape": "VM.Standard.E6.Flex",
+    "ssh_key_path": "/app/config/remote-enc/id_ed25519",
+    "ssh_timeout_sec": 300,
+    "ssh_user": "ubuntu",
+    "subnet_id": "ocid1.subnet.oc1.ap-osaka-1.REPLACE",
+    "worker_image": "kix.ocir.io/REPLACE/ffmpeg-worker:latest"
+}

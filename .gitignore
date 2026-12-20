@@ -1,0 +1,23 @@
+# Local configuration and credentials
+config.json
+config.*.json
+!orchestrator/config.example.json
+oci-config
+*.pem
+*.key
+id_ed25519
+id_ed25519.pub
+keys/
+
+# Build outputs
+remote-enc
+remoteenc
+orchestrator/remote-enc
+orchestrator/remoteenc
+
+# Test data and logs
+test/
+*.ts
+*.mp4
+*.log
+*.tar.xz
