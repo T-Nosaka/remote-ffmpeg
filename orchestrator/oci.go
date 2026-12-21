@@ -95,32 +95,115 @@ func (c *ociClients) uploadFile(ctx context.Context, localPath, objectName strin
 	return nil
 }
 
-// downloadFile streams the object to localPath. Encoded outputs are small
-// (hundreds of MB at most), so a single GetObject stream is sufficient.
+const (
+	downloadChunkSize = 50 * 1024 * 1024
+	downloadAttempts  = 5
+)
+
+// offsetWriter writes at a fixed file offset, advancing as bytes land.
+type offsetWriter struct {
+	f   *os.File
+	off int64
+}
+
+func (w *offsetWriter) Write(p []byte) (int, error) {
+	n, err := w.f.WriteAt(p, w.off)
+	w.off += int64(n)
+	return n, err
+}
+
+// downloadFile fetches the object in Range chunks (50MiB), retrying each
+// chunk with backoff. A dropped connection therefore only costs the current
+// chunk, not the whole transfer: encoded outputs can be several GB, and a
+// single-stream copy that dies near the end wastes the entire remote encode.
 func (c *ociClients) downloadFile(ctx context.Context, objectName, localPath string) error {
-	resp, err := c.os.GetObject(ctx, objectstorage.GetObjectRequest{
+	head, err := c.os.HeadObject(ctx, objectstorage.HeadObjectRequest{
 		NamespaceName: common.String(c.cfg.Namespace),
 		BucketName:    common.String(c.cfg.Bucket),
 		ObjectName:    common.String(objectName),
 	})
 	if err != nil {
-		return fmt.Errorf("download %s: %w", objectName, err)
+		return fmt.Errorf("download %s: head: %w", objectName, err)
 	}
-	defer resp.Content.Close()
+	if head.ContentLength == nil {
+		return fmt.Errorf("download %s: head: no content length", objectName)
+	}
+	total := *head.ContentLength
 
 	f, err := os.Create(localPath)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", localPath, err)
 	}
-	written, err := io.Copy(f, resp.Content)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
+	defer f.Close()
+	if err := f.Truncate(total); err != nil {
+		return fmt.Errorf("create %s: %w", localPath, err)
 	}
-	if err != nil {
+
+	started := time.Now()
+	var done int64
+	for offset := int64(0); offset < total; offset += downloadChunkSize {
+		end := offset + downloadChunkSize - 1
+		if end >= total {
+			end = total - 1
+		}
+		want := end - offset + 1
+		var lastErr error
+		for attempt := 1; attempt <= downloadAttempts; attempt++ {
+			if attempt > 1 {
+				backoff := time.Duration(1<<(attempt-2)) * time.Second
+				logf("download %s: chunk at %d attempt %d/%d after %v (last error: %v)",
+					objectName, offset, attempt, downloadAttempts, backoff, lastErr)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(backoff):
+				}
+			}
+			lastErr = c.downloadChunk(ctx, objectName, f, offset, end, want)
+			if lastErr == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+		if lastErr != nil {
+			return fmt.Errorf("download %s: failed at %d/%d bytes: %w", objectName, done, total, lastErr)
+		}
+		done += want
+	}
+	if err := f.Close(); err != nil {
 		return fmt.Errorf("write %s: %w", localPath, err)
 	}
-	if resp.ContentLength != nil && written != *resp.ContentLength {
-		return fmt.Errorf("download %s: size mismatch (got %d, want %d)", objectName, written, *resp.ContentLength)
+	st, err := os.Stat(localPath)
+	if err != nil {
+		return fmt.Errorf("download %s: stat: %w", objectName, err)
+	}
+	if st.Size() != total {
+		return fmt.Errorf("download %s: size mismatch (got %d, want %d)", objectName, st.Size(), total)
+	}
+	logf("download %s: %d bytes in %s", objectName, total, time.Since(started).Round(time.Millisecond))
+	return nil
+}
+
+func (c *ociClients) downloadChunk(ctx context.Context, objectName string, f *os.File, offset, end, want int64) error {
+	resp, err := c.os.GetObject(ctx, objectstorage.GetObjectRequest{
+		NamespaceName: common.String(c.cfg.Namespace),
+		BucketName:    common.String(c.cfg.Bucket),
+		ObjectName:    common.String(objectName),
+		Range:         common.String(fmt.Sprintf("bytes=%d-%d", offset, end)),
+	})
+	if err != nil {
+		return fmt.Errorf("get range %d-%d: %w", offset, end, err)
+	}
+	defer resp.Content.Close()
+	w := &offsetWriter{f: f, off: offset}
+	written, err := io.Copy(w, resp.Content)
+	if err != nil {
+		return fmt.Errorf("write range %d-%d after %d bytes: %w", offset, end, written, err)
+	}
+	if written != want {
+		return fmt.Errorf("range %d-%d: short read (got %d, want %d)", offset, end, written, want)
 	}
 	return nil
 }
@@ -138,7 +221,7 @@ func (c *ociClients) deleteObject(ctx context.Context, objectName string) {
 
 // launchInstance creates the preemptible worker instance and waits for RUNNING.
 // Returns instance OCID and private IP.
-func (c *ociClients) launchInstance(ctx context.Context, jobID string, metadata map[string]string) (string, string, error) {
+func (c *ociClients) launchInstance(ctx context.Context, jobID string, metadata map[string]string, bootGB int64) (string, string, error) {
 	pubKey, err := os.ReadFile(c.cfg.SSHPublicKeyPath)
 	if err != nil {
 		return "", "", fmt.Errorf("read ssh public key: %w", err)
@@ -157,7 +240,7 @@ func (c *ociClients) launchInstance(ctx context.Context, jobID string, metadata 
 			},
 			SourceDetails: core.InstanceSourceViaImageDetails{
 				ImageId:             common.String(c.cfg.ImageID),
-				BootVolumeSizeInGBs: common.Int64(c.cfg.BootVolumeGB),
+				BootVolumeSizeInGBs: common.Int64(bootGB),
 			},
 			CreateVnicDetails: &core.CreateVnicDetails{
 				SubnetId:       common.String(c.cfg.SubnetID),

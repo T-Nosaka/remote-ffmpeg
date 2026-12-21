@@ -17,18 +17,48 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/oracle/oci-go-sdk/v65/core"
 )
 
+// logf writes to stderr and, once initLogFile has run, also appends to the
+// log file. EPGStation does not retain the encode child's stderr, so the
+// file is the only evidence left when a remote job fails.
+var (
+	logMu   sync.Mutex
+	logFile io.Writer
+)
+
+func initLogFile(path string) {
+	if path == "" {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[remote-enc] log file %s: %v (stderr only)\n", path, err)
+		return
+	}
+	logMu.Lock()
+	logFile = f
+	logMu.Unlock()
+}
+
 func logf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "[remote-enc %s] %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
+	line := fmt.Sprintf("[remote-enc %s] %s\n", time.Now().Format("2006-01-02 15:04:05"), fmt.Sprintf(format, args...))
+	logMu.Lock()
+	defer logMu.Unlock()
+	fmt.Fprint(os.Stderr, line)
+	if logFile != nil {
+		fmt.Fprint(logFile, line)
+	}
 }
 
 // infraError marks failures where a local fallback makes sense
@@ -51,13 +81,14 @@ func main() {
 
 func run() int {
 	var (
-		configPath = flag.String("config", envOr("REMOTE_ENC_CONFIG", ""), "path to config JSON")
-		input      = flag.String("input", os.Getenv("INPUT"), "input TS path (default: $INPUT)")
-		output     = flag.String("output", os.Getenv("OUTPUT"), "output path (default: $OUTPUT)")
-		jobPath    = flag.String("job", "", "path to job.json ({duration_sec, ffmpeg_args})")
-		localOnly  = flag.Bool("local-only", false, "skip OCI and encode locally")
-		dryRun     = flag.Bool("dry-run", false, "validate config/job and print the plan, then exit")
-		checkOCI   = flag.Bool("check-oci", false, "verify OCI credentials and referenced resources (read-only), then exit")
+		configPath  = flag.String("config", envOr("REMOTE_ENC_CONFIG", ""), "path to config JSON")
+		input       = flag.String("input", os.Getenv("INPUT"), "input TS path (default: $INPUT)")
+		output      = flag.String("output", os.Getenv("OUTPUT"), "output path (default: $OUTPUT)")
+		jobPath     = flag.String("job", "", "path to job.json ({duration_sec, ffmpeg_args})")
+		localOnly   = flag.Bool("local-only", false, "skip OCI and encode locally")
+		dryRun      = flag.Bool("dry-run", false, "validate config/job and print the plan, then exit")
+		checkOCI    = flag.Bool("check-oci", false, "verify OCI credentials and referenced resources (read-only), then exit")
+		downloadObj = flag.String("download-object", "", "diagnostic: download this bucket object to -output and exit")
 	)
 	flag.Parse()
 
@@ -65,6 +96,24 @@ func run() int {
 	if err != nil {
 		logf("%v", err)
 		return 2
+	}
+	initLogFile(cfg.LogFile)
+
+	if *downloadObj != "" {
+		if *output == "" || cfg.Bucket == "" || cfg.Namespace == "" {
+			logf("usage: remote-enc -config cfg.json -download-object <object> -output <path>")
+			return 2
+		}
+		clients, err := newOCIClients(cfg)
+		if err != nil {
+			logf("%v", err)
+			return 2
+		}
+		if err := clients.downloadFile(context.Background(), *downloadObj, *output); err != nil {
+			logf("%v", err)
+			return 1
+		}
+		return 0
 	}
 
 	if *checkOCI {
@@ -100,8 +149,10 @@ func run() int {
 	}
 
 	if *dryRun {
-		logf("plan: shape=%s ocpus=%v mem=%vGB bucket=%s worker=%s fallback=%v localOnly=%v",
-			cfg.Shape, cfg.Ocpus, cfg.MemoryGB, cfg.Bucket, cfg.WorkerImage, cfg.fallback(), *localOnly)
+		st, _ := os.Stat(*input)
+		bootGB, berr := bootVolumeGB(st.Size(), cfg.BootVolumeGB, cfg.BootVolumeMaxGB)
+		logf("plan: shape=%s ocpus=%v mem=%vGB boot=%dGB (input %d bytes, err=%v) bucket=%s worker=%s fallback=%v localOnly=%v",
+			cfg.Shape, cfg.Ocpus, cfg.MemoryGB, bootGB, st.Size(), berr, cfg.Bucket, cfg.WorkerImage, cfg.fallback(), *localOnly)
 		logf("args: %v", substituteArgs(job, *input, *output))
 		return 0
 	}
@@ -159,6 +210,16 @@ func runRemote(ctx context.Context, cfg *Config, job *Job, jobPath, input, outpu
 		return 0, infra(err)
 	}
 
+	st, err := os.Stat(input)
+	if err != nil {
+		return 0, infra(fmt.Errorf("input: %w", err))
+	}
+	bootGB, err := bootVolumeGB(st.Size(), cfg.BootVolumeGB, cfg.BootVolumeMaxGB)
+	if err != nil {
+		return 0, infra(err)
+	}
+	logf("input %d bytes: boot volume %dGB (floor %dGB, cap %dGB)", st.Size(), bootGB, cfg.BootVolumeGB, cfg.BootVolumeMaxGB)
+
 	jobID := newJobID()
 	prefix := "jobs/" + jobID
 	inputObj := prefix + "/input.ts"
@@ -168,13 +229,21 @@ func runRemote(ctx context.Context, cfg *Config, job *Job, jobPath, input, outpu
 
 	cleanupCtx := context.Background()
 	var instanceID string
+	keepOutput := false
 	defer func() {
 		if instanceID != "" && !cfg.KeepInstanceOnError {
 			clients.terminateInstance(cleanupCtx, instanceID)
 		}
 		clients.deleteObject(cleanupCtx, inputObj)
 		clients.deleteObject(cleanupCtx, jobObj)
-		clients.deleteObject(cleanupCtx, outputObj)
+		if keepOutput {
+			// Download failed: leave the finished output in the bucket
+			// (lifecycle rule deletes it in a few days) so it can be
+			// fetched by hand instead of re-encoding locally.
+			logf("keeping output object %s for manual recovery", outputObj)
+		} else {
+			clients.deleteObject(cleanupCtx, outputObj)
+		}
 	}()
 
 	if err := clients.uploadFile(ctx, jobPath, jobObj); err != nil {
@@ -195,7 +264,7 @@ func runRemote(ctx context.Context, cfg *Config, job *Job, jobPath, input, outpu
 		"os_region":      cfg.Region,
 		"worker_image":   cfg.WorkerImage,
 	}
-	instanceID, ip, err := clients.launchInstance(ctx, jobID, metadata)
+	instanceID, ip, err := clients.launchInstance(ctx, jobID, metadata, bootGB)
 	if err != nil {
 		return 0, infra(err)
 	}
@@ -247,6 +316,7 @@ func runRemote(ctx context.Context, cfg *Config, job *Job, jobPath, input, outpu
 
 	tmpOut := output + ".remote-enc.tmp"
 	if err := clients.downloadFile(ctx, outputObj, tmpOut); err != nil {
+		keepOutput = true
 		return 0, infra(err)
 	}
 	if err := os.Rename(tmpOut, output); err != nil {

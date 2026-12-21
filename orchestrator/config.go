@@ -17,7 +17,9 @@ type Config struct {
 	Shape               string  `json:"shape"`
 	Ocpus               float32 `json:"ocpus"`
 	MemoryGB            float32 `json:"memory_gb"`
-	BootVolumeGB        int64   `json:"boot_volume_gb"`
+	BootVolumeGB        int64   `json:"boot_volume_gb"`     // floor; grown for large inputs
+	BootVolumeMaxGB     int64   `json:"boot_volume_max_gb"` // hard cap; default 500
+	LogFile             string  `json:"log_file"`           // append logf output here too; default /app/logs/remote-enc.log
 	Bucket              string  `json:"bucket"`
 	Namespace           string  `json:"namespace"`
 	WorkerImage         string  `json:"worker_image"` // OCIR ref of the ffmpeg worker container
@@ -55,6 +57,16 @@ func (c *Config) applyDefaults() {
 	}
 	if c.BootVolumeGB == 0 {
 		c.BootVolumeGB = 50
+	}
+	if c.BootVolumeMaxGB == 0 {
+		c.BootVolumeMaxGB = 500
+	}
+	if c.LogFile == "" {
+		if v := os.Getenv("REMOTE_ENC_LOG"); v != "" {
+			c.LogFile = v
+		} else {
+			c.LogFile = "/app/logs/remote-enc.log"
+		}
 	}
 	if c.SSHUser == "" {
 		c.SSHUser = "ubuntu"
@@ -144,4 +156,21 @@ func loadJob(path string) (*Job, error) {
 		return nil, fmt.Errorf("job: ffmpeg_args is empty")
 	}
 	return &j, nil
+}
+
+// bootVolumeGB picks the worker boot volume size. The configured
+// boot_volume_gb is a floor; for large inputs the volume grows to
+// input*1.3 + 10GiB (input TS plus encoded output plus OS/docker headroom),
+// rounded up to whole GiB. Needing more than the cap is an error so a
+// runaway size never launches (billing guard); the caller falls back locally.
+func bootVolumeGB(inputSize, floorGB, maxGB int64) (int64, error) {
+	const gib = 1024 * 1024 * 1024
+	need := (inputSize*13/10 + 10*gib + gib - 1) / gib
+	if need <= floorGB {
+		return floorGB, nil
+	}
+	if need > maxGB {
+		return 0, fmt.Errorf("boot volume: input %d bytes needs %dGB, over cap %dGB", inputSize, need, maxGB)
+	}
+	return need, nil
 }

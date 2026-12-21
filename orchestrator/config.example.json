@@ -1,6 +1,7 @@
 {
     "availability_domain": "REPLACE:AP-OSAKA-1-AD-1",
     "boot_volume_gb": 50,
+    "boot_volume_max_gb": 500,
     "bucket": "ffmpeg-jobs",
     "compartment_id": "ocid1.compartment.oc1..REPLACE",
     "encode_max_sec": 0,
@@ -8,6 +9,7 @@
     "image_id": "ocid1.image.oc1.ap-osaka-1.REPLACE",
     "launch_timeout_sec": 300,
     "local_ffmpeg": "/usr/local/bin/ffmpeg-static",
+    "log_file": "/app/logs/remote-enc.log",
     "memory_gb": 8,
     "namespace": "REPLACE",
     "oci_config_path": "/app/config/remote-enc/oci-config",

@@ -165,6 +165,8 @@ EPGStationコンテナへ入れる場合は、生成した`remote-enc`をイメ�
 | `ssh_user` / `ssh_key_path` | ワーカーVMへのSSHユーザーと秘密鍵 |
 | `local_ffmpeg` | フォールバック用ffmpeg |
 | `oci_config_path` / `oci_profile` | OCI設定ファイルとプロファイル |
+| `boot_volume_gb` / `boot_volume_max_gb` | ワーカーVMのルートボリューム下限と上限（GB）。入力が大きい場合は入力×1.3＋10GBまで自動で広がり、上限を超える場合は起動せずローカルへフォールバック |
+| `log_file` | `remote-enc`のログ追記先。EPGStationは子のstderrを残さないため、失敗時の証跡はここに残る（既定`/app/logs/remote-enc.log`） |
 
 設定ファイルへOCI APIキーの秘密鍵そのものは書きません。OCI設定ファイルと鍵ファイルは、EPGStation側の安全な場所へ置いてください。
 
@@ -183,6 +185,14 @@ OCI認証と参照先を確認します。
 ```sh
 INPUT=input.ts OUTPUT=output.mp4 \
   ./remote-enc -config config.json -job job.json -dry-run
+```
+
+出力のダウンロードは50MiBのRangeチャンク単位で行い、チャンクごとに再試行します。最終的に失敗した場合は、完成した出力オブジェクトをバケットに残すので、手動で回収できます（バケットのライフサイクル削除が前提）。
+
+ダウンロードだけを試す場合は`-download-object`を使います。
+
+```sh
+./remote-enc -config config.json -download-object <object> -output <path>
 ```
 
 ローカルだけで実行する場合は`-local-only`を使います。
