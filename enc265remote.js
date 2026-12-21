@@ -28,10 +28,12 @@ const output = process.env.OUTPUT;
 const isDualMono = parseInt(process.env.AUDIOCOMPONENTTYPE, 10) == 2;
 
 // Quality variants via argv, e.g. enc265remote.js crf=26 preset=slow height=720
+// local=1 skips OCI and encodes on this machine (remote-enc -local-only),
+// keeping the same progress JSON, subtitles and dual-mono handling.
 // Defaults mirror enc265l.js (crf 32 / preset fast / source height).
-const opts = { crf: '32', preset: 'fast', height: '' };
+const opts = { crf: '32', preset: 'fast', height: '', local: '' };
 for (const a of process.argv.slice(2)) {
-    const m = a.match(/^(crf|preset|height)=(.+)$/);
+    const m = a.match(/^(crf|preset|height|local)=(.+)$/);
     if (m) opts[m[1]] = m[2];
 }
 
@@ -104,7 +106,11 @@ const getDuration = filePath => {
     const jobPath = path.join(os.tmpdir(), `remote-enc-job-${process.pid}.json`);
     fs.writeFileSync(jobPath, JSON.stringify({ duration_sec: duration, ffmpeg_args: args }));
 
-    const child = spawn(remoteEnc, ['-config', remoteEncConfig, '-job', jobPath], {
+    const encArgs = ['-config', remoteEncConfig, '-job', jobPath];
+    if (opts.local === '1') {
+        encArgs.push('-local-only');
+    }
+    const child = spawn(remoteEnc, encArgs, {
         env: { ...process.env, INPUT: input, OUTPUT: output },
     });
 
