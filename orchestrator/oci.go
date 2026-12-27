@@ -251,11 +251,7 @@ func (c *ociClients) launchInstance(ctx context.Context, jobID string, metadata 
 				"ffmpeg-job": jobID,
 				"managed-by": "remote-enc",
 			},
-			PreemptibleInstanceConfig: &core.PreemptibleInstanceConfigDetails{
-				PreemptionAction: core.TerminatePreemptionAction{
-					PreserveBootVolume: common.Bool(false),
-				},
-			},
+			PreemptibleInstanceConfig: preemptibleConfig(c.cfg),
 		},
 	})
 	if err != nil {
@@ -344,4 +340,15 @@ func shortID(jobID string) string {
 		return jobID[:12]
 	}
 	return jobID
+}
+
+func preemptibleConfig(cfg *Config) *core.PreemptibleInstanceConfigDetails {
+	if !cfg.preemptible() {
+		return nil
+	}
+	return &core.PreemptibleInstanceConfigDetails{
+		PreemptionAction: core.TerminatePreemptionAction{
+			PreserveBootVolume: common.Bool(false),
+		},
+	}
 }

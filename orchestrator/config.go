@@ -31,11 +31,19 @@ type Config struct {
 	OCIConfigPath       string  `json:"oci_config_path"` // optional; empty = default provider chain
 	OCIProfile          string  `json:"oci_profile"`
 	FallbackOnFailure   *bool   `json:"fallback_on_failure"` // default true
+	Preemptible         *bool   `json:"preemptible"`         // default true; some shapes (e.g. A4.Flex) do not support preemptible
 	KeepInstanceOnError bool    `json:"keep_instance_on_error"`
 
 	LaunchTimeoutSec int `json:"launch_timeout_sec"` // default 300
 	SSHTimeoutSec    int `json:"ssh_timeout_sec"`    // default 300
 	EncodeMaxSec     int `json:"encode_max_sec"`     // 0 = duration*4 + 1800
+}
+
+func (c *Config) preemptible() bool {
+	if c.Preemptible == nil {
+		return true
+	}
+	return *c.Preemptible
 }
 
 func (c *Config) fallback() bool {
